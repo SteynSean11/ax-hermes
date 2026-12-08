@@ -779,3 +779,73 @@ class TestUsageFromSanitizedResponse:
 
         assert seen["resp"] is resp
         assert captured["usage_details"] == {"input": 7, "output": 3}
+
+
+class TestGenerationNaming:
+    """Observation names must be low-cardinality; per-run values go in metadata.
+
+    Langfuse evaluators, dashboards and saved views target observations by
+    name, so a name that embeds the loop index ("LLM call 3") fragments them.
+    """
+
+    def test_generation_name_is_stable_and_index_lives_in_metadata(self, monkeypatch):
+        sys.modules.pop("plugins.observability.langfuse", None)
+        mod = importlib.import_module("plugins.observability.langfuse")
+
+        started: list = []
+
+        class _Span:
+            def update(self, **kw):
+                pass
+
+            def end(self, **kw):
+                pass
+
+            def set_trace_io(self, **kw):
+                pass
+
+            def start_observation(self, **kw):
+                started.append(kw)
+                return _Span()
+
+        class _RootCM:
+            def __enter__(self):
+                return _Span()
+
+            def __exit__(self, *exc):
+                return False
+
+        class _Client:
+            def create_trace_id(self, seed=None):
+                return f"trace::{seed}"
+
+            def start_as_current_observation(self, **kw):
+                return _RootCM()
+
+            def flush(self):
+                pass
+
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: _Client())
+        monkeypatch.setattr(mod, "_end_observation", lambda *a, **k: None)
+        mod._TRACE_STATE.clear()
+
+        for n in (1, 2, 7):
+            mod.on_pre_llm_request(
+                task_id="t",
+                session_id="s",
+                model="m",
+                provider="p",
+                api_mode="chat",
+                api_call_count=n,
+                request_messages=[{"role": "user", "content": "hi"}],
+                turn_id="s:t:turn1",
+                api_request_id=f"s:t:turn1:api:{n}",
+            )
+
+        gens = [kw for kw in started if kw.get("as_type") == "generation"]
+        assert len(gens) == 3
+        # Invariant: same operation => same name, regardless of loop index.
+        assert len({g["name"] for g in gens}) == 1
+        assert not any(ch.isdigit() for ch in gens[0]["name"])
+        # The index is preserved as metadata so ordering is still queryable.
+        assert [g["metadata"]["api_call_count"] for g in gens] == [1, 2, 7]

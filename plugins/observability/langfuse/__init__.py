@@ -891,10 +891,14 @@ def on_pre_llm_request(
         state.generations[req_key] = _start_child_observation(
             state,
             client=client,
-            name=f"LLM call {api_call_count}",
+            # Stable, low-cardinality name: Langfuse evaluators/dashboards
+            # target observations by name, so the per-turn loop index lives in
+            # metadata rather than the name.
+            name="LLM call",
             as_type="generation",
             input_value=_serialize_messages(input_messages),
             metadata={
+                "api_call_count": api_call_count,
                 "provider": provider,
                 "platform": platform,
                 "api_mode": api_mode,
