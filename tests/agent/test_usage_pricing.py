@@ -291,6 +291,33 @@ def test_google_and_vertex_routes_share_official_pricing_snapshot():
     assert all(route.billing_mode == "official_docs_snapshot" for route in routes)
 
 
+def test_claude_subscription_providers_bill_as_included():
+    """Claude Pro/Max subscription providers are flat-rate, like openai-codex.
+
+    Without a route they fell through to ``billing_mode="unknown"`` and every
+    usage consumer saw "cost unknown" instead of "included".
+    """
+    usage = CanonicalUsage(input_tokens=1000, output_tokens=500)
+    for provider in (
+        "claude-subscription-directsdk-experimental",
+        "claude-subscription",
+    ):
+        route = resolve_billing_route("claude-sonnet-5-5[1m]", provider=provider)
+        assert route.billing_mode == "subscription_included"
+
+        cost = estimate_usage_cost(
+            "claude-sonnet-5-5[1m]", usage, provider=provider, base_url=""
+        )
+        assert cost.status == "included"
+        assert cost.amount_usd == 0
+
+
+def test_claude_subscription_route_does_not_capture_metered_anthropic():
+    """The subscription route must not swallow the pay-per-token API route."""
+    route = resolve_billing_route("claude-sonnet-4-5", provider="anthropic")
+    assert route.billing_mode == "official_docs_snapshot"
+
+
 def test_vertex_default_model_estimates_cached_usage(monkeypatch):
     """The bundled Vertex profile's default auxiliary model must fall back to
     Google snapshot pricing when the OpenAI-compatible endpoint has no model
