@@ -32,6 +32,30 @@ def test_real_read_tool_binaries_confirm_option_ownership(
     assert completed.stdout == expected_output
 
 
+def _gnu_sort(candidates=("sort", "gnusort", "gsort")):
+    """Return the path of a GNU coreutils ``sort``, or None if there isn't one.
+
+    The ``--compress-program`` case below pins GNU's option grammar: a leading-dash value after
+    ``--compress-program`` is the program to run. uutils ``sort`` (the default ``/usr/bin/sort`` on
+    Ubuntu 26.04) instead rejects ``-payload-marker`` as an unknown option and exits 2, so the
+    payload never runs. That fails closed, but it is not what this test models. Those systems ship
+    GNU ``sort`` alongside as ``gnusort``; macOS (BSD) ``sort`` reports "GNU sort", not coreutils.
+    """
+    for name in candidates:
+        path = shutil.which(name)
+        if path is None:
+            continue
+        try:
+            version = subprocess.run(
+                [path, "--version"], capture_output=True, text=True, timeout=10
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if "GNU coreutils" in version:
+            return path
+    return None
+
+
 @pytest.mark.parametrize(
     ("tool", "args", "stdin", "needs_tty"),
     [
@@ -49,6 +73,11 @@ def test_real_binaries_execute_leading_dash_program_payload(
     """A PATH marker proves these binaries do not reparse '-program' as an option."""
     if shutil.which(tool) is None or (needs_tty and shutil.which("script") is None):
         pytest.skip(f"{tool} or script is not installed")
+    executable = tool
+    if tool == "sort":
+        executable = _gnu_sort()
+        if executable is None:
+            pytest.skip("GNU coreutils sort is not installed (sort here is not GNU, e.g. uutils)")
 
     marker = tmp_path / "executed"
     payload = tmp_path / "-payload-marker"
@@ -68,7 +97,7 @@ def test_real_binaries_execute_leading_dash_program_payload(
         "MARKER": str(marker),
         "TERM": "xterm",
     }
-    argv = [tool, *resolved_args]
+    argv = [executable, *resolved_args]
     if needs_tty:
         argv = ["script", "-qec", shlex.join(argv), "/dev/null"]
 
