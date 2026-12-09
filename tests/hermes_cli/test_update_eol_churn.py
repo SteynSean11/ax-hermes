@@ -13,9 +13,11 @@ the whole tree as modified. These tests pin down that coupling.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -197,3 +199,79 @@ def test_non_repo_is_ignored(tmp_path: Path, capsys: pytest.CaptureFixture) -> N
     _normalize_managed_eol(GIT_CMD, tmp_path)
 
     assert capsys.readouterr().out == ""
+
+
+def _age_checkout(repo: Path) -> None:
+    """Make the checkout look like a real install that has been sitting for a while.
+
+    Files predate the index by far more than a clock second and the index has been rewritten since
+    (any later ``git status`` does that), so every entry's recorded stat matches its file and none
+    is racily clean. Git then trusts the stat data and never looks at file content.
+    """
+    old = time.time() - 3600
+    for name in filter(None, _git(repo, "ls-files", "-z").stdout.split("\0")):
+        if (repo / name).exists():  # a sparse checkout lists paths it never wrote
+            os.utime(repo / name, (old, old))
+    _git(repo, "status", "--porcelain")  # refresh: records the aged stat data, rewrites the index now
+
+
+def test_churn_is_repaired_even_when_git_trusts_stat_and_sees_nothing(tmp_path: Path) -> None:
+    """A long-lived install's churn is invisible to a stat-trusting ``git diff``.
+
+    Under ``autocrlf=false`` a stat-matching entry is assumed clean without reading the file, so
+    ``git diff`` reports nothing for a tree whose files are all CRLF. An implementation that asks
+    ``git diff`` what is dirty then sees no churn, pins ``autocrlf=false`` and leaves the CRLF
+    files on disk. The probe has to look at content.
+    """
+    files = {f"pkg/mod_{i:02d}.py": f"VALUE = {i}\n".encode() for i in range(20)}
+    repo = _managed_repo(tmp_path, files)
+    _age_checkout(repo)
+
+    # Precondition: this really is the stat-blind state, otherwise the test proves nothing.
+    assert _dirty(repo) == set()
+    assert all(b"\r\n" in (repo / name).read_bytes() for name in files)
+
+    _normalize_managed_eol(GIT_CMD, repo)
+
+    assert not any(b"\r\n" in (repo / name).read_bytes() for name in files)
+    assert _dirty(repo) == set()
+    assert _autocrlf(repo) == "false"
+    # The probe works on a throwaway index copy: the real index keeps its content, and stale stat
+    # data for the rewritten files is harmless (git refreshes it), so nothing reads as modified.
+    assert _git(repo, "status", "--porcelain").stdout == ""
+    assert _git(repo, "diff", "--cached", "--name-only").stdout == ""
+
+
+def test_sparse_checkout_excluded_files_are_not_restored(tmp_path: Path) -> None:
+    """The index copy carries no skip-worktree flag, so excluded paths look deleted to ``git diff``.
+    They must not be mistaken for churn and written into a sparse working tree."""
+    files = {"keep/a.py": b"a = 1\n", "skip/b.py": b"b = 2\n"}
+    repo = _managed_repo(tmp_path, files)
+    _git(repo, "sparse-checkout", "set", "--cone", "keep")
+    assert not (repo / "skip" / "b.py").exists()
+    _age_checkout(repo)
+
+    _normalize_managed_eol(GIT_CMD, repo)
+
+    assert not (repo / "skip").exists()
+    assert b"\r\n" not in (repo / "keep" / "a.py").read_bytes()
+    assert _autocrlf(repo) == "false"
+
+
+def test_real_edits_survive_when_git_trusts_stat(tmp_path: Path) -> None:
+    """The content-based probe must still leave a file with a genuine local edit alone.
+
+    Same contract as ``test_real_edits_survive_even_when_line_endings_also_flipped``, but on an
+    aged checkout where the churn is stat-blind.
+    """
+    repo = _managed_repo(tmp_path, {"churn.py": b"y = 2\n", "edited.py": b"z = 3\n"})
+    _age_checkout(repo)
+    edited = repo / "edited.py"
+    edited.write_bytes(b"z = 3\r\nz2 = 4\r\n")  # a real change, CRLF too
+
+    _normalize_managed_eol(GIT_CMD, repo)
+
+    assert b"\r\n" not in (repo / "churn.py").read_bytes()
+    assert edited.read_bytes() == b"z = 3\r\nz2 = 4\r\n"
+    assert _dirty(repo) == {"edited.py"}
+    assert _autocrlf(repo) == "false"

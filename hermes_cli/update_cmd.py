@@ -31,6 +31,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time as _time
 from datetime import datetime
 from pathlib import Path
@@ -3072,12 +3073,59 @@ def _normalize_managed_eol(git_cmd, repo_root):
     # persisting anything we might not be able to follow through on.
     probe = git_cmd + ["-c", "core.autocrlf=false"]
 
+    # ``git diff`` trusts an index entry whose recorded stat still matches the file and never reads
+    # that file's content. Git records the CRLF size and mtime at checkout, and stock git only
+    # re-compares content for entries written in the same clock second as the index, so on any
+    # install that has been sitting for a while every churned file reads clean and a plain ``git
+    # diff`` finds none of it. Detect against a throwaway copy of the index with no stat data
+    # instead, which forces a content comparison of every tracked file. The real index is only
+    # written by ``_forget_stat`` below, and only for the entries being repaired.
+    index_env: dict = {}
+    scratch: dict = {"dir": None, "entries": b""}
+
+    def _build_content_index():
+        scratch["dir"] = tempfile.mkdtemp(prefix="hermes-eol-")
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(scratch["dir"], "index")}
+        listing = subprocess.run(
+            git_cmd + ["ls-files", "-s", "-z"], cwd=repo_root, capture_output=True
+        )
+        if listing.returncode != 0:
+            return None
+        scratch["entries"] = listing.stdout
+        built = subprocess.run(
+            git_cmd + ["update-index", "-z", "--index-info"],  # --index-info must come last
+            cwd=repo_root, input=listing.stdout, capture_output=True, env=env,
+        )
+        return env if built.returncode == 0 else None
+
+    def _forget_stat(paths):
+        """Zero the recorded stat of ``paths`` in the REAL index; mode and blob stay as they were.
+
+        ``git checkout`` skips an entry whose recorded stat matches the file, even when forced, so
+        on a stat-blind checkout it would report success and rewrite nothing. A zeroed entry reads
+        as "never stat'd", so the checkout rewrites the file and records fresh stat. It also has to
+        be reset before the rewrite, not after: once the file shrinks to LF, git sees a size
+        mismatch against the stale CRLF size and calls the entry modified without ever comparing
+        content, leaving ``git status`` dirty for good.
+        """
+        wanted = {p.encode("utf-8") for p in paths}
+        entries = [
+            e for e in scratch["entries"].split(b"\0")
+            if b"\t" in e and e.split(b"\t", 1)[1] in wanted
+        ]
+        done = subprocess.run(
+            git_cmd + ["update-index", "-z", "--index-info"],
+            cwd=repo_root, input=b"\0".join(entries) + b"\0", capture_output=True,
+        )
+        return done.returncode == 0
+
     def _dirty(*extra):
         out = subprocess.run(
             probe + ["diff", "-z", "--name-only", *extra],
             cwd=repo_root,
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
+            env=index_env or None,
         )
         if out.returncode != 0:
             return None
@@ -3101,12 +3149,20 @@ def _normalize_managed_eol(git_cmd, repo_root):
         if effective.stdout.strip().lower() != "true":
             return
 
+        built_env = _build_content_index()
+        if built_env is None:
+            # Can't see content, so can't tell churn from edits: leave the checkout as found.
+            return
+        index_env.update(built_env)
+
         eol_only = _eol_only()
         if eol_only is None:
             return
         if eol_only:
             # Pathspec over stdin, not argv: a fully renormalized checkout is
             # thousands of paths, well past the Windows command-line limit.
+            if not _forget_stat(eol_only):
+                return
             subprocess.run(
                 probe
                 + ["checkout", "--pathspec-from-file=-", "--pathspec-file-nul", "--"],
@@ -3131,6 +3187,9 @@ def _normalize_managed_eol(git_cmd, repo_root):
     except Exception:
         # Never let line-ending cleanup block an update.
         pass
+    finally:
+        if scratch["dir"]:
+            shutil.rmtree(scratch["dir"], ignore_errors=True)
 
 def _cmd_update_impl(args, gateway_mode: bool):
     """Body of ``cmd_update`` — kept separate so the wrapper can always
