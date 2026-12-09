@@ -13,9 +13,11 @@ the whole tree as modified. These tests pin down that coupling.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -59,7 +61,31 @@ def _managed_repo(tmp_path: Path, files: dict[str, bytes]) -> Path:
     for name in files:
         (repo / name).unlink()
     _git(repo, "checkout", "--", ".")
+    _expose_churn(repo)
     return repo
+
+
+def _expose_churn(repo: Path) -> None:
+    """Make the CRLF churn visible to an ``autocrlf=false`` diff, whatever the checkout's timing.
+
+    After the checkout above, the index records each file's CRLF size and mtime, so by stat alone
+    every file reads clean. Git only re-compares *content* for "racily clean" entries, and stock git
+    judges racy at whole-second granularity: an entry is racy when its mtime-second is >= the
+    index file's mtime-second. So a file shows as churn only if it was written in the same clock
+    second as the index. A checkout that straddles a second boundary (a loaded CI runner, or a big
+    tree like the 1200-file case) leaves its earlier files looking clean, and the number of dirty
+    files becomes a function of timing.
+
+    Put every file's mtime in the future, so each entry is racy against any index git can write
+    (an index is never newer than "now"). Backdating the index instead would not hold: ``git status``
+    rewrites it, and the next diff would be back to depending on the clock. Under
+    ``autocrlf=true`` the content still matches the blob once normalized, so the tree still reads
+    clean there, which is the property these tests rely on.
+    """
+    future = time.time() + 3600
+    tracked = _git(repo, "ls-files", "-z").stdout.split("\0")
+    for name in filter(None, tracked):
+        os.utime(repo / name, (future, future))
 
 
 def _dirty(repo: Path) -> set[str]:
@@ -191,6 +217,24 @@ def test_churn_across_more_files_than_fit_in_one_argv(tmp_path: Path) -> None:
 
     assert _dirty(repo) == set()
     assert _autocrlf(repo) == "false"
+
+
+def test_churn_is_visible_even_if_the_checkout_straddled_a_clock_second(tmp_path: Path) -> None:
+    """Fixture contract: how many files read dirty must not depend on clock timing.
+
+    Git decides "racily clean" per whole second, so churn can vanish when the index is written in a
+    later second than the files. That happens during a slow checkout, and again whenever a git
+    command (``git status`` here) rewrites the index. Simulate both: the fixture must still report
+    every file.
+    """
+    files = {f"pkg/mod_{i:03d}.py": f"VALUE = {i}\n".encode() for i in range(50)}
+    repo = _managed_repo(tmp_path, files)
+
+    _git(repo, "status", "--porcelain")  # rewrites the index
+    later = time.time() + 5
+    os.utime(repo / ".git" / "index", (later, later))  # ...and a later clock second than the files
+
+    assert _dirty(repo) == set(files)
 
 
 def test_non_repo_is_ignored(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
