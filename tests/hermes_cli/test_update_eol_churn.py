@@ -247,6 +247,9 @@ def test_sparse_checkout_excluded_files_are_not_restored(tmp_path: Path) -> None
     They must not be mistaken for churn and written into a sparse working tree."""
     files = {"keep/a.py": b"a = 1\n", "skip/b.py": b"b = 2\n"}
     repo = _managed_repo(tmp_path, files)
+    # Git only removes a file from a sparse tree if its stat still matches the index (it does not
+    # compare content), so refresh first in case the fixture left the stat data stale.
+    _git(repo, "status", "--porcelain")
     _git(repo, "sparse-checkout", "set", "--cone", "keep")
     assert not (repo / "skip" / "b.py").exists()
     _age_checkout(repo)
